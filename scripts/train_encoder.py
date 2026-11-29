@@ -121,3 +121,47 @@ def main():
         model.train()
         optimizer.zero_grad(set_to_none=True)
         total_loss = 0.0
+        for i, batch in enumerate(train_loader):
+            y = batch.pop("labels").to(device)
+            inputs = {k: v.to(device) for k, v in batch.items()}
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                enabled=(args.precision == "bf16")):
+                logits = model(**inputs).logits
+                loss = F.binary_cross_entropy_with_logits(logits.float(), y, pos_weight=pos_weight)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite training loss")
+            total_loss += loss.item() * len(y)
+            actual_accumulation = min(args.accumulation,
+                                      len(train_loader) - (i // args.accumulation) * args.accumulation)
+            (loss / actual_accumulation).backward()
+            if (i + 1) % args.accumulation == 0 or i + 1 == len(train_loader):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+        probabilities = infer_probabilities(model, val_loader, device, args.precision)
+        candidates = []
+        for t in np.linspace(0.10, 0.90, 17):
+            threshold = round(float(t), 2)
+            scores = evaluate(scorer, val_rows, decode(probabilities, threshold, labels), labels)
+            candidates.append({"threshold": threshold, **scores})
+        selected = max(candidates, key=lambda x: (x["micro_f1"], x["macro_f1"], -abs(x["threshold"] - 0.5)))
+        result = {"epoch": epoch, "train_loss": total_loss / len(train_rows), **selected}
+        history.append({**result, "threshold_search": candidates})
+        (args.output / "validation_history.json").write_text(json.dumps(history, indent=2))
+        key = (selected["micro_f1"], selected["macro_f1"], -abs(selected["threshold"] - 0.5))
+        if best is None or key > best[0]:
+            best = (key, result)
+            model.save_pretrained(args.output / "best", safe_serialization=True)
+            tok.save_pretrained(args.output / "best")
+            np.savez_compressed(args.output / "best_validation_probabilities.npz", probabilities=probabilities)
+            (args.output / "selected.json").write_text(json.dumps(result, indent=2))
+        print(json.dumps(result), flush=True)
+    complete = {"selected": best[1], "elapsed_seconds": time.time() - start_time,
+                "test_labels_read": False, "smoke_test_only": args.smoke}
+    (args.output / "complete.json").write_text(json.dumps(complete, indent=2))
+    print("TRAINING_COMPLETE", json.dumps(complete), flush=True)
+
+
+if __name__ == "__main__":
+    main()
