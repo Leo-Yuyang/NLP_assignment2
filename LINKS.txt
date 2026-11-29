@@ -1,0 +1,8 @@
+GitHub repository:
+https://github.com/Leo-Yuyang/NLP_assignment2
+
+Overleaf project:
+https://www.overleaf.com/project/6b0c2c427c3fd7dafc82edc1/share#095499bfd1e30339f9ebd00d3c3fe6aec9e181d7b7488517
+
+Team name: FrameLens27
+Task: SemEval-2027 Task 9, English Subtask 1
