@@ -99,3 +99,59 @@ def main():
         probs = fitted.predict_proba(v.transform(r["text"] for r in subset))
         frames = decode(probs, config["threshold"], labels)
         scores = evaluate(scorer, subset, frames, labels)
+        pred_path, gold_path = out / f"{name}_predictions.tsv", out / f"{name}_gold.tsv"
+        write_tsv(pred_path, subset, frames)
+        write_tsv(gold_path, subset, [r["frames"] for r in subset])
+        check = subprocess.run([
+            sys.executable, str(SCORER_PATH), "-g", str(gold_path), "-p", str(pred_path),
+            "-f", str(ROOT / "config/labels.txt"), "-o",
+        ], capture_output=True, text=True, check=True)
+        cli_micro, cli_macro = map(float, check.stdout.strip().split("\t"))
+        assert abs(cli_micro - scores["micro_f1"]) < 1e-12
+        assert abs(cli_macro - scores["macro_f1"]) < 1e-12
+        (out / f"{name}_official_scorer.log").write_text(check.stdout + check.stderr)
+        results["splits"][name] = {
+            **scores, "paragraphs": len(subset),
+            "gold_empty_sets": sum(not r["frames"] for r in subset),
+            "predicted_empty_sets": sum(not f for f in frames),
+        }
+        results["all_empty_sanity_baseline"][name] = evaluate(
+            scorer, subset, [[] for _ in subset], labels
+        )
+        if name == "test":
+            errors = [
+                {"doc_id": r["doc_id"], "begin_span": r["begin_span"], "end_span": r["end_span"],
+                 "text": r["text"], "gold": r["frames"], "predicted": f}
+                for r, f in zip(subset, frames) if set(r["frames"]) != set(f)
+            ]
+            (out / "test_errors_private.json").write_text(json.dumps(errors, indent=2, ensure_ascii=False))
+
+    (out / "results.json").write_text(json.dumps(results, indent=2))
+    print(json.dumps(results, indent=2), flush=True)
+
+    if args.refit_development:
+        full = load_jsonl(ROOT / "data/processed/all_training.jsonl")
+        dev = load_jsonl(ROOT / "data/processed/development_inputs.jsonl")
+        full_v = vectorizer()
+        full_x = full_v.fit_transform(r["text"] for r in full)
+        full_y = mlb.transform([r["frames"] for r in full])
+        full_model = model(config["C"]).fit(full_x, full_y)
+        predictions = decode(full_model.predict_proba(full_v.transform(r["text"] for r in dev)),
+                             config["threshold"], labels)
+        path = out / "subtask_1_best_prediction.txt"
+        write_tsv(path, dev, predictions)
+        check = subprocess.run([sys.executable, str(SCORER_PATH), "-p", str(path),
+                                "-f", str(ROOT / "config/labels.txt")],
+                               capture_output=True, text=True, check=True)
+        if "Prediction file format is correct" not in check.stdout:
+            raise ValueError("Development file format was not confirmed")
+        (out / "development_format_check.log").write_text(check.stdout + check.stderr)
+        with zipfile.ZipFile(out / "development_submission_baseline.zip", "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(path, arcname=path.name)
+        joblib.dump({"vectorizer": full_v, "model": full_model, "labels": labels,
+                     "threshold": config["threshold"]}, out / "full_training_model.joblib")
+        print("Prepared", len(dev), "development predictions; not uploaded or evaluated online.")
+
+
+if __name__ == "__main__":
+    main()

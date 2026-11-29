@@ -49,3 +49,33 @@ class FramingDataset(Dataset):
 
     def __getitem__(self, index):
         return self.items[index]
+
+
+class Collator:
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def __call__(self, items):
+        features = [{key: val for key, val in item.items() if key != "labels"}
+                    for item in items]
+        batch = self.tokenizer.pad(features, padding=True, pad_to_multiple_of=8,
+                                   return_tensors="pt")
+        if "labels" in items[0]:
+            batch["labels"] = torch.as_tensor(np.stack([item["labels"] for item in items]))
+        return batch
+
+
+def infer_probabilities(model, loader, device, precision):
+    model.eval()
+    outputs = []
+    with torch.inference_mode():
+        for batch in loader:
+            inputs = {k: v.to(device) for k, v in batch.items() if k != "labels"}
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                                enabled=(device.type == "cuda" and precision == "bf16")):
+                logits = model(**inputs).logits
+            outputs.append(torch.sigmoid(logits.float()).cpu().numpy())
+    result = np.concatenate(outputs)
+    if not np.isfinite(result).all():
+        raise FloatingPointError("Non-finite prediction probabilities")
+    return result
